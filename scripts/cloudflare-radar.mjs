@@ -44,6 +44,7 @@ export async function fetchTargetRanking({ token, limit = 30, userAgent }) {
   }
   try {
     const res = await fetch(`${RADAR_URL}?dateRange=1d&limit=${limit}&format=json`, {
+      signal: AbortSignal.timeout(30_000),
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/json",

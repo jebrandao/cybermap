@@ -35,6 +35,9 @@ const CVE_LIMIT = Number(process.env.CVE_LIMIT || 8);
 const TARGET_RANKING_LIMIT = Number(process.env.TARGET_RANKING_LIMIT || 30);
 const REQUEST_DELAY_MS = 400;
 const DSHIELD_429_WAIT_S = Number(process.env.DSHIELD_429_WAIT_S || 300);
+// Tempo limite por requisicao e espera base entre tentativas (5 s, 15 s, ...).
+const FETCH_TIMEOUT_S = Number(process.env.FETCH_TIMEOUT_S || 30);
+const RETRY_WAIT_S = Number(process.env.RETRY_WAIT_S || 5);
 
 const SEVERITY_COLORS = {
   CRITICAL: "#ff3366",
@@ -107,15 +110,45 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Toda requisicao tem tempo limite: sem ele, um servidor que aceita a conexao e
+// nao responde seguraria a execucao ate o teto do workflow.
+function fetchWithTimeout(url, options = {}) {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(FETCH_TIMEOUT_S * 1000) });
+}
+
+// Busca JSON com ate `retries` novas tentativas. Repete so o que pode passar
+// sozinho: queda de rede, tempo esgotado, HTTP 5xx, corpo truncado/invalido e
+// 429 (este com a espera propria, ver abaixo). Um 4xx (erro nosso) falha na
+// hora. Se todas as tentativas falharem, a execucao falha de forma visivel.
 async function fetchJSON(url, { retries = 2 } = {}) {
+  let lastError;
+  // Espera crescente entre tentativas (RETRY_WAIT_S, x3, ...). Na ultima nao espera: so desiste.
+  const retryLater = async (error, attempt) => {
+    lastError = error;
+    if (attempt >= retries) return;
+    const waitS = Math.round(RETRY_WAIT_S * 3 ** attempt * 10) / 10;
+    console.warn(`${error.message}; nova tentativa em ${waitS}s (${attempt + 1}/${retries})`);
+    await sleep(waitS * 1000);
+  };
+
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const res = await fetch(url, {
-      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
-    });
+    let res;
+    try {
+      res = await fetchWithTimeout(url, {
+        headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      });
+    } catch (err) {
+      const reason = err.name === "TimeoutError" ? `tempo esgotado (${FETCH_TIMEOUT_S}s)` : err.cause?.code || err.message;
+      await retryLater(new Error(`Falha em ${url}: ${reason}`), attempt);
+      continue;
+    }
+
     if (res.status === 429) {
       // O DShield pede para parar 5 minutos ao receber 429 (e respeitar o
       // Retry-After, se vier); para os demais servicos (ex.: NVD) basta o
       // Retry-After ou 30 s.
+      lastError = new Error(`Falha em ${url}: HTTP 429 apos ${attempt + 1} tentativa(s)`);
+      if (attempt >= retries) continue;
       const retryAfter = Number(res.headers.get("retry-after")) || 0;
       const minimum = url.includes("isc.sans.edu") ? DSHIELD_429_WAIT_S : 30;
       const waitS = Math.max(retryAfter, minimum);
@@ -123,12 +156,20 @@ async function fetchJSON(url, { retries = 2 } = {}) {
       await sleep(waitS * 1000);
       continue;
     }
+    if (res.status >= 500) {
+      await retryLater(new Error(`Falha em ${url}: HTTP ${res.status}`), attempt);
+      continue;
+    }
     if (!res.ok) {
       throw new Error(`Falha em ${url}: HTTP ${res.status}`);
     }
-    return res.json();
+    try {
+      return await res.json();
+    } catch (err) {
+      await retryLater(new Error(`Resposta invalida de ${url}: ${err.message}`), attempt);
+    }
   }
-  throw new Error(`Falha em ${url} apos ${retries} tentativas`);
+  throw lastError;
 }
 
 async function loadCentroids() {
@@ -174,7 +215,7 @@ async function fetchBlocklistSample(skipIps) {
   const sample = [];
   for (const service of BLOCKLIST_SERVICES) {
     try {
-      const res = await fetch(`https://lists.blocklist.de/lists/${service.key}.txt`, {
+      const res = await fetchWithTimeout(`https://lists.blocklist.de/lists/${service.key}.txt`, {
         headers: { "User-Agent": USER_AGENT },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -201,7 +242,7 @@ async function lookupCountriesBulk(ips) {
   for (let i = 0; i < ips.length; i += 100) {
     const chunk = ips.slice(i, i + 100);
     try {
-      const res = await fetch("https://api.country.is", {
+      const res = await fetchWithTimeout("https://api.country.is", {
         method: "POST",
         headers: { "User-Agent": USER_AGENT, "Content-Type": "application/json" },
         body: JSON.stringify(chunk),
