@@ -18,9 +18,10 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    # Teto de seguranca: com esperas de 5 min apos 429 do DShield, uma execucao
-    # normal (~1 min) nunca chega perto disso.
-    timeout-minutes: 30
+    # Teto de seguranca: uma execucao normal leva ~1 min (o 429 do DShield nao
+    # espera mais, so aborta). Um teto curto impede que uma execucao travada
+    # segure a fila e faca as seguintes serem canceladas pelo concurrency.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 

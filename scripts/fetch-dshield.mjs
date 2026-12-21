@@ -34,7 +34,22 @@ const TOTAL_PORTS_SAMPLE = Number(process.env.TOTAL_PORTS_SAMPLE || 50);
 const CVE_LIMIT = Number(process.env.CVE_LIMIT || 8);
 const TARGET_RANKING_LIMIT = Number(process.env.TARGET_RANKING_LIMIT || 30);
 const REQUEST_DELAY_MS = 400;
-const DSHIELD_429_WAIT_S = Number(process.env.DSHIELD_429_WAIT_S || 300);
+// Os detalhes caros (proporcao TCP/UDP, tags de threat feed, total do dia) mudam
+// devagar: so sao refeitos a cada DETAILS_REFRESH_MIN; nas demais execucoes sao
+// reaproveitados do attacks.json anterior. Assim a maioria das execucoes faz
+// ~2 chamadas ao DShield em vez de ~35.
+const DETAILS_REFRESH_MIN = Number(process.env.DETAILS_REFRESH_MIN || 180);
+// Se o DShield limitar (429) e o dado publicado ja tiver mais que isto, a
+// execucao falha de proposito (aviso visivel) em vez de pular em silencio.
+const STALE_ALERT_H = Number(process.env.STALE_ALERT_H || 3);
+
+// 429 do DShield: nao espera dentro da execucao (isso travava a fila e estourava
+// o teto do job). Para de consultar, mantem o dado anterior e termina; a proxima
+// execucao, 15 min depois, ja cumpre o "pare por 5 minutos" que a API pede.
+class RateLimitedError extends Error {}
+let dshieldRateLimited = false;
+let dshieldRequests = 0;
+
 // Tempo limite por requisicao e espera base entre tentativas (5 s, 15 s, ...).
 const FETCH_TIMEOUT_S = Number(process.env.FETCH_TIMEOUT_S || 30);
 const RETRY_WAIT_S = Number(process.env.RETRY_WAIT_S || 5);
@@ -121,6 +136,10 @@ function fetchWithTimeout(url, options = {}) {
 // 429 (este com a espera propria, ver abaixo). Um 4xx (erro nosso) falha na
 // hora. Se todas as tentativas falharem, a execucao falha de forma visivel.
 async function fetchJSON(url, { retries = 2 } = {}) {
+  const isDshield = url.includes("isc.sans.edu");
+  if (isDshield && dshieldRateLimited) {
+    throw new RateLimitedError("DShield ja respondeu 429 nesta execucao");
+  }
   let lastError;
   // Espera crescente entre tentativas (RETRY_WAIT_S, x3, ...). Na ultima nao espera: so desiste.
   const retryLater = async (error, attempt) => {
@@ -134,6 +153,7 @@ async function fetchJSON(url, { retries = 2 } = {}) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     let res;
     try {
+      if (isDshield) dshieldRequests++;
       res = await fetchWithTimeout(url, {
         headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
       });
@@ -144,14 +164,14 @@ async function fetchJSON(url, { retries = 2 } = {}) {
     }
 
     if (res.status === 429) {
-      // O DShield pede para parar 5 minutos ao receber 429 (e respeitar o
-      // Retry-After, se vier); para os demais servicos (ex.: NVD) basta o
-      // Retry-After ou 30 s.
+      if (isDshield) {
+        dshieldRateLimited = true;
+        throw new RateLimitedError(`429 recebido de ${new URL(url).host}`);
+      }
+      // Demais servicos (ex.: NVD): respeita o Retry-After ou espera 30 s.
       lastError = new Error(`Falha em ${url}: HTTP 429 apos ${attempt + 1} tentativa(s)`);
       if (attempt >= retries) continue;
-      const retryAfter = Number(res.headers.get("retry-after")) || 0;
-      const minimum = url.includes("isc.sans.edu") ? DSHIELD_429_WAIT_S : 30;
-      const waitS = Math.max(retryAfter, minimum);
+      const waitS = Math.max(Number(res.headers.get("retry-after")) || 0, 30);
       console.warn(`429 recebido de ${new URL(url).host}, aguardando ${waitS}s...`);
       await sleep(waitS * 1000);
       continue;
@@ -332,53 +352,131 @@ function isoDateDaysAgo(days) {
   return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
-async function main() {
-  console.log("Buscando top portas (hoje)...");
-  const { ports: topPorts, date: portsDate } = await fetchTopPorts(TOP_PORTS_LIMIT);
-
-  await sleep(REQUEST_DELAY_MS);
-
-  console.log("Buscando top portas (7 dias atras)...");
-  let portsWeekAgo = [];
-  let portsWeekAgoDate = null;
+// Dado publicado na ultima execucao bem-sucedida (ou null na primeira vez).
+async function loadPrevious() {
   try {
-    const weekAgo = await fetchTopPorts(TOP_PORTS_LIMIT, isoDateDaysAgo(7));
-    portsWeekAgo = weekAgo.ports;
-    portsWeekAgoDate = weekAgo.date;
-  } catch (err) {
-    console.warn(`Nao foi possivel buscar portas de 7 dias atras: ${err.message}`);
+    return JSON.parse(await readFile(join(DATA_DIR, "attacks.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// Um 429 do DShield aborta a execucao inteira: dados parciais nao devem
+// sobrescrever o ultimo conjunto completo. Qualquer outro erro so e registrado.
+function warnOrAbort(err, message) {
+  if (err instanceof RateLimitedError) throw err;
+  console.warn(`${message}: ${err.message}`);
+}
+
+async function main() {
+  const prev = await loadPrevious();
+  const detailsAgeMin = prev?.detailsRefreshedAt
+    ? (Date.now() - Date.parse(prev.detailsRefreshedAt)) / 60000
+    : Infinity;
+  const fullRefresh = !(detailsAgeMin < DETAILS_REFRESH_MIN);
+  console.log(
+    fullRefresh
+      ? "Atualizacao completa dos detalhes (TCP/UDP, tags de ameaca, total do dia)."
+      : `Reaproveitando detalhes da ultima atualizacao completa (${Math.round(detailsAgeMin)} min atras).`
+  );
+
+  console.log("Buscando top portas (hoje)...");
+  let { ports: topPorts, date: portsDate } = await fetchTopPorts(TOP_PORTS_LIMIT);
+
+  // Desde 19/12 o DShield devolve "hoje" vazio (so {"date","limit"}) por horas.
+  // Nesse caso usa o ultimo dia fechado, para o painel nao ficar sem dados, e
+  // marca isso (portsFallback) para a tela rotular como "Ontem" e nao "Hoje".
+  let portsFallback = false;
+  if (topPorts.length === 0) {
+    const fallbackDate = isoDateDaysAgo(1);
+    if (prev?.portsFallback && prev.portsDate === fallbackDate && prev.ports?.length) {
+      console.log(`Top portas de hoje vazio no DShield; reaproveitando as de ${fallbackDate}.`);
+      topPorts = prev.ports;
+      portsDate = fallbackDate;
+      portsFallback = true;
+    } else {
+      await sleep(REQUEST_DELAY_MS);
+      console.log(`Top portas de hoje vazio no DShield; buscando as de ${fallbackDate}...`);
+      try {
+        const fb = await fetchTopPorts(TOP_PORTS_LIMIT, fallbackDate);
+        if (fb.ports.length) {
+          topPorts = fb.ports;
+          portsDate = fb.date || fallbackDate;
+          portsFallback = true;
+        }
+      } catch (err) {
+        warnOrAbort(err, "Nao foi possivel buscar as portas do dia anterior");
+      }
+    }
   }
 
-  await sleep(REQUEST_DELAY_MS);
+  // 7 dias atras: o conjunto so muda uma vez por dia.
+  let portsWeekAgo = [];
+  let portsWeekAgoDate = null;
+  const prevWeek = prev?.portsHistory?.week_ago;
+  if (prevWeek?.date === isoDateDaysAgo(7) && prevWeek.ports?.length) {
+    portsWeekAgo = prevWeek.ports;
+    portsWeekAgoDate = prevWeek.date;
+  } else {
+    await sleep(REQUEST_DELAY_MS);
+    console.log("Buscando top portas (7 dias atras)...");
+    try {
+      const weekAgo = await fetchTopPorts(TOP_PORTS_LIMIT, isoDateDaysAgo(7));
+      portsWeekAgo = weekAgo.ports;
+      portsWeekAgoDate = weekAgo.date;
+    } catch (err) {
+      warnOrAbort(err, "Nao foi possivel buscar portas de 7 dias atras");
+    }
+  }
 
   // Amostra maior (so pra somar), sem inflar a lista exibida na tela --
   // da um numero mais representativo do volume total do dia sem custar
   // requisicoes extras de TCP/UDP para portas que nao aparecem na lista.
-  console.log("Buscando amostra ampla de portas para o total do dia...");
-  let totalRecordsToday = null;
-  try {
-    const { ports: totalList } = await fetchTopPorts(TOTAL_PORTS_SAMPLE);
-    totalRecordsToday = totalList.reduce((sum, p) => sum + (Number(p.records) || 0), 0);
-  } catch (err) {
-    console.warn(`Nao foi possivel calcular o total do dia: ${err.message}`);
+  let totalRecordsToday = prev?.totalRecordsToday ?? null;
+  if (fullRefresh || totalRecordsToday === null) {
+    await sleep(REQUEST_DELAY_MS);
+    console.log("Buscando amostra ampla de portas para o total do dia...");
+    try {
+      const { ports: totalList } = await fetchTopPorts(TOTAL_PORTS_SAMPLE);
+      totalRecordsToday = totalList.reduce((sum, p) => sum + (Number(p.records) || 0), 0);
+    } catch (err) {
+      warnOrAbort(err, "Nao foi possivel calcular o total do dia");
+    }
   }
 
   // O acumulado "de hoje" enche devagar no comeco do dia UTC, entao o total do
-  // dia anterior (completo) e uma base bem mais estavel para o contador.
-  await sleep(REQUEST_DELAY_MS);
-  console.log("Buscando amostra ampla de portas do dia anterior...");
+  // dia anterior (completo) e uma base bem mais estavel para o contador. Esse
+  // valor, por ser de um dia fechado, so muda uma vez por dia.
   let totalRecordsYesterday = null;
   let yesterdayDate = null;
-  try {
-    const { ports: yList, date } = await fetchTopPorts(TOTAL_PORTS_SAMPLE, isoDateDaysAgo(1));
-    totalRecordsYesterday = yList.reduce((sum, p) => sum + (Number(p.records) || 0), 0);
-    yesterdayDate = date;
-  } catch (err) {
-    console.warn(`Nao foi possivel calcular o total do dia anterior: ${err.message}`);
+  if (prev?.yesterdayDate === isoDateDaysAgo(1) && prev.totalRecordsYesterday) {
+    totalRecordsYesterday = prev.totalRecordsYesterday;
+    yesterdayDate = prev.yesterdayDate;
+  } else {
+    await sleep(REQUEST_DELAY_MS);
+    console.log("Buscando amostra ampla de portas do dia anterior...");
+    try {
+      const { ports: yList, date } = await fetchTopPorts(TOTAL_PORTS_SAMPLE, isoDateDaysAgo(1));
+      totalRecordsYesterday = yList.reduce((sum, p) => sum + (Number(p.records) || 0), 0);
+      yesterdayDate = date;
+    } catch (err) {
+      warnOrAbort(err, "Nao foi possivel calcular o total do dia anterior");
+    }
   }
 
-  console.log("Buscando proporcao TCP/UDP por porta...");
+  // Proporcao TCP/UDP: reaproveita a da lista anterior; so consulta no ciclo
+  // completo ou para uma porta que acabou de entrar no ranking.
+  const prevPorts = new Map((prev?.ports || []).map((p) => [p.port, p]));
   for (const p of topPorts) {
+    const old = prevPorts.get(p.port);
+    // Porta ja vista: reaproveita o que havia, mesmo sem TCP/UDP (o DShield as
+    // vezes nao devolve a proporcao; repetir a consulta a cada execucao so
+    // gastaria requisicoes). Tenta de novo no ciclo completo.
+    if (!fullRefresh && old) {
+      if (old.tcpPct !== undefined) p.tcpPct = old.tcpPct;
+      if (old.udpPct !== undefined) p.udpPct = old.udpPct;
+      continue;
+    }
     await sleep(REQUEST_DELAY_MS);
     try {
       const detail = await fetchJSON(`https://isc.sans.edu/api/port/${p.port}?json`);
@@ -387,7 +485,7 @@ async function main() {
       if (!Number.isNaN(tcp)) p.tcpPct = tcp;
       if (!Number.isNaN(udp)) p.udpPct = udp;
     } catch (err) {
-      console.warn(`Nao foi possivel obter proporcao TCP/UDP da porta ${p.port}: ${err.message}`);
+      warnOrAbort(err, `Nao foi possivel obter proporcao TCP/UDP da porta ${p.port}`);
     }
   }
 
@@ -425,6 +523,13 @@ async function main() {
   const entries = topIps.filter((e) => (e.source || e.ip || "").trim());
   const dshieldIps = entries.map((e) => (e.source || e.ip).trim());
 
+  // Tags de ameaca ja conhecidas por IP (da execucao anterior).
+  const prevTags = new Map(
+    (prev?.events || [])
+      .filter((e) => e.origin === "dshield" && Array.isArray(e.threatTags))
+      .map((e) => [e.ip, e.threatTags])
+  );
+
   console.log("Buscando amostra de IPs no blocklist.de...");
   const blocklistSample = await fetchBlocklistSample(dshieldIps);
 
@@ -442,13 +547,18 @@ async function main() {
     let asnCountry = null;
     let threatTags = [];
     if (position < IP_DETAIL_LIMIT) {
-      await sleep(REQUEST_DELAY_MS);
-      try {
-        const details = await fetchJSON(`https://isc.sans.edu/api/ip/${ip}?json`);
-        asnCountry = details?.ip?.ascountry || null;
-        threatTags = buildThreatTags(details?.ip?.threatfeeds);
-      } catch (err) {
-        console.warn(`Nao foi possivel consultar ${ip} no DShield: ${err.message}`);
+      if (!fullRefresh && prevTags.has(ip)) {
+        // IP ja consultado: reaproveita as tags (o pais vem do geo-IP).
+        threatTags = prevTags.get(ip);
+      } else {
+        await sleep(REQUEST_DELAY_MS);
+        try {
+          const details = await fetchJSON(`https://isc.sans.edu/api/ip/${ip}?json`);
+          asnCountry = details?.ip?.ascountry || null;
+          threatTags = buildThreatTags(details?.ip?.threatfeeds);
+        } catch (err) {
+          warnOrAbort(err, `Nao foi possivel consultar ${ip} no DShield`);
+        }
       }
     }
     const country = geoCountries.get(ip) || asnCountry;
@@ -537,6 +647,8 @@ async function main() {
 
   const payload = {
     generatedAt: new Date().toISOString(),
+    // Momento da ultima atualizacao COMPLETA dos detalhes caros (ver DETAILS_REFRESH_MIN).
+    detailsRefreshedAt: fullRefresh ? new Date().toISOString() : prev.detailsRefreshedAt,
     source: "SANS Internet Storm Center / DShield (isc.sans.edu)",
     portAttributionNote:
       "A porta/tipo de ataque de cada evento e sorteada com peso pela distribuicao agregada de topports do dia; a API nao associa porta a um IP atacante especifico.",
@@ -547,7 +659,10 @@ async function main() {
     totalRecordsToday,
     totalRecordsYesterday,
     yesterdayDate,
+    // Data a que `ports` se refere. Se portsFallback, "hoje" veio vazio no
+    // DShield e esta e a data do dia anterior.
     portsDate,
+    portsFallback,
     totalRecordsNote:
       `Soma dos registros (records) das ${TOTAL_PORTS_SAMPLE} portas mais reportadas no dia pela API topports do DShield. Nao e o total absoluto de todos os ataques da internet -- e uma amostra real considerável, nao uma estimativa inventada. totalRecordsToday e parcial (o dia UTC ainda esta em andamento e enche devagar no comeco); totalRecordsYesterday e o dia anterior completo, usado como base do contador na tela.`,
     cveNote:
@@ -556,7 +671,7 @@ async function main() {
       "Ranking baseado no volume de registros dos eventos coletados, agrupado pelo pais dos hubs de destino estilizados -- nao reflete vitimas reais por pais.",
     ports: topPorts,
     portsHistory: {
-      today: { date: portsDate, ports: topPorts },
+      today: { date: portsDate, ports: topPorts, fallback: portsFallback },
       week_ago: { date: portsWeekAgoDate, ports: portsWeekAgo },
     },
     hubsNote:
@@ -586,9 +701,28 @@ async function main() {
     JSON.stringify(payload, null, 2)
   );
   console.log(`OK: ${events.length} eventos, ${payload.ports.length} portas, ${cves.length} CVEs -> data/attacks.json`);
+  console.log(`Requisicoes ao DShield nesta execucao: ${dshieldRequests}`);
+}
+
+// 429 do DShield: nenhum dado e gravado (o ultimo conjunto completo continua
+// valendo) e a execucao termina sem erro -- exceto se esse dado ja estiver velho
+// demais (STALE_ALERT_H), quando falha de proposito para o aviso aparecer.
+async function handleRateLimited(err) {
+  const prev = await loadPrevious();
+  const ageH = prev?.generatedAt ? (Date.now() - Date.parse(prev.generatedAt)) / 3600000 : Infinity;
+  const msg = `DShield limitou as consultas (${err.message}); dados anteriores mantidos (${
+    Number.isFinite(ageH) ? ageH.toFixed(1) + " h" : "sem dado anterior"
+  }). Requisicoes feitas: ${dshieldRequests}.`;
+  if (ageH > STALE_ALERT_H) {
+    console.error(`::error title=Dados desatualizados::${msg}`);
+    process.exit(1);
+  }
+  console.warn(`::warning title=DShield 429::${msg}`);
+  process.exit(0);
 }
 
 main().catch((err) => {
+  if (err instanceof RateLimitedError) return handleRateLimited(err);
   console.error(err);
   process.exit(1);
 });

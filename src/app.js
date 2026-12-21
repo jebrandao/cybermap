@@ -363,6 +363,16 @@
     });
   }
 
+  // Quando o DShield devolve "hoje" vazio, o coletor publica o ultimo dia
+  // fechado (today.fallback). O botao passa a dizer "Ontem" para nao rotular
+  // dado de ontem como "Hoje".
+  function labelPortsToday(today) {
+    const btn = document.querySelector('.period-btn[data-period="today"]');
+    if (!btn || !today || !today.fallback) return;
+    btn.textContent = "Ontem";
+    if (today.date) btn.title = `Dados de ${today.date} (o DShield ainda não publicou os de hoje)`;
+  }
+
   function renderPortList(ports) {
     portListEl.innerHTML = "";
     ports
@@ -1095,6 +1105,7 @@
       liveData = data;
       hubList = buildHubList(data);
       portsHistory = data.portsHistory || null;
+      labelPortsToday(portsHistory && portsHistory.today);
       updatedAtEl.textContent = `Fonte: ${data.source}`;
       initAttackCounter(data);
       renderPortList(data.ports || []);
